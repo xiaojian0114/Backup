@@ -1,0 +1,16 @@
+{
+  "name": "backup-system",
+  "version": "1.0.0",
+  "scripts": {
+    "build:frontend": "cd frontend && npm run build",
+    "build:backend": "cd backend && mvn clean package",
+    "build:electron": "cd electron && npm run build",
+    "build": "npm run build:backend && npm run build:frontend && npm run build:electron",
+    "start:dev": "concurrently \"cd frontend && npm run dev\" \"cd backend && mvn spring-boot:run\"",
+    "start:electron": "cd electron && npm start",
+    "dist": "npm run build && cd electron && npm run dist"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

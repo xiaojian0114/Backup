@@ -1,0 +1,71 @@
+{
+  "name": "backup-system-electron",
+  "version": "1.0.0",
+  "main": "out/main.js",
+  "description": "文件备份工具（支持敏感文件检测和目录备份）",
+  "author": "超级睡觉王",
+  "scripts": {
+    "start": "npm run build && electron .",
+    "build": "tsc",
+    "watch": "tsc -w",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder",
+    "prebuild": "node fix-permissions.js"
+  },
+  "devDependencies": {
+    "@types/ms": "^2.1.0",
+    "concurrently": "^8.2.2",
+    "electron": "^29.0.0",
+    "electron-builder": "^24.13.0",
+    "typescript": "^5.4.5",
+    "wait-on": "^7.2.0"
+  },
+  "dependencies": {
+    "electron-serve": "^1.1.0"
+  },
+  "build": {
+    "appId": "com.example.backupsystem",
+    "productName": "备份功能",
+    "copyright": "Copyright © 2025",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "out/**/*",
+      "preload.js",
+      {
+        "from": "../frontend/dist",
+        "to": "dist"
+      },
+      "node_modules/**/*",
+      "!node_modules/**/*.map"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": false,
+      "asar": true,
+      "asarUnpack": []
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "installerIcon": false,
+      "uninstallerIcon": false,
+      "runAfterFinish": false
+    },
+    "extraResources": [
+      {
+        "from": "../backend/target/demo-0.0.1-SNAPSHOT.jar",
+        "to": "./demo-0.0.1-SNAPSHOT.jar"
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": "backup",
+        "name": "Backup System File",
+        "role": "Editor"
+      }
+    ]
+  }
+}
