@@ -1,1 +1,6 @@
-electron/dist/
+# 保留dist下的小文件，忽略大文件（示例：>50MB）
+!electron/dist/**/*.json       # 保留配置文件
+!electron/dist/**/*.md        # 保留说明文件
+electron/dist/**/*.{exe,jar}  # 忽略所有.exe和.jar（你的大文件类型）
+# 或按文件大小动态忽略（需配合Git LFS，但你已禁用LFS，改用纯文本规则）
+# （注：Git原生不支持按大小过滤，需结合步骤1的历史清理）
