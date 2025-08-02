@@ -1,6 +1,9 @@
 package com.example.demo.entity;
 
+import org.springframework.data.annotation.Id;
+
 public class BackupLog {
+    @Id
     private Long id;
     private Long taskId;
     private String filename;

@@ -1,5 +1,13 @@
 <template>
   <div class="backup-manager">
+    <!-- 加载动画遮罩 -->
+    <div v-if="isLoadingFolder" class="loading-overlay">
+      <div class="loading-spinner">
+        <div class="spinner"></div>
+        <p class="loading-text">正在处理文件夹...</p>
+      </div>
+    </div>
+
     <div class="header">
       <h1>备份任务管理</h1>
       <div class="system-status">
@@ -25,19 +33,26 @@
           选择源目录
         </button>
 
-        <!-- 目标目录选择 -->
-        <input
-          type="file"
-          id="targetFolderInput"
-          ref="targetFolderInput"
-          webkitdirectory
-          directory
-          @change="handleTargetFolderSelect"
-          class="hidden"
-        />
-        <button @click="selectTargetFolder" class="btn secondary">
-          选择目标目录
-        </button>
+        <!-- 目标盘选择 -->
+        <div class="disk-selector">
+          <label>目标磁盘:</label>
+          <select
+            v-model="selectedDiskId"
+            class="select-control"
+            @change="onDiskChange"
+            :disabled="!disksLoaded"
+          >
+            <option value="">-- 选择目标磁盘 --</option>
+            <option
+              v-for="disk in disks"
+              :key="disk.diskId"
+              :value="disk.diskId"
+            >
+              {{ disk.name || disk.serialNumber || disk.diskId }} (可用:
+              {{ formatSize(disk.availableCapacity) }})
+            </option>
+          </select>
+        </div>
 
         <!-- 备份模式选择 -->
         <div class="backup-mode-selector">
@@ -64,7 +79,7 @@
 
         <button
           @click="refresh"
-          :disabled="!form.sourcePath && !form.targetPath"
+          :disabled="!form.sourcePath && !selectedDiskId"
           class="btn default"
         >
           刷新
@@ -84,12 +99,15 @@
         </div>
         <div
           class="path-item target-path"
-          v-if="form.targetPath"
+          v-if="selectedDisk"
           @click="setCurrentView('target')"
           :class="{ active: currentViewType === 'target' }"
         >
-          <div class="path-label">目标目录</div>
-          <div class="path-value">{{ formatPath(form.targetPath) }}</div>
+          <div class="path-label">目标磁盘</div>
+          <div class="path-value">
+            {{ selectedDisk.name || selectedDisk.diskId }} (可用:
+            {{ formatSize(selectedDisk.availableCapacity) }})
+          </div>
         </div>
       </div>
 
@@ -149,7 +167,7 @@
               <p>
                 {{
                   (currentViewType === "source" && form.sourcePath) ||
-                  (currentViewType === "target" && form.targetPath)
+                  (currentViewType === "target" && selectedDiskId)
                     ? "加载目录失败，请点击刷新重试"
                     : `请选择${
                         currentViewType === "source" ? "源" : "目标"
@@ -231,12 +249,11 @@
     </div>
   </div>
 </template>
-
 <script lang="ts">
-import { defineComponent, ref, computed, onMounted } from "vue";
+import { defineComponent, ref, computed, onMounted, watch } from "vue";
 import TreeNode from "../components/TreeNode.vue";
 import { useBackupStore } from "@/store/backupStore";
-import { backupApi, configApi } from "@/api";
+import { backupApi, configApi, diskApi } from "@/api";
 import { ElMessage } from "element-plus";
 
 export default defineComponent({
@@ -244,19 +261,23 @@ export default defineComponent({
   setup() {
     const backupStore = useBackupStore();
 
-    // 表单状态
+    // Form state
     const form = ref({
-      sourceDiskId: "", // 源磁盘ID（格式：C、D，无冒号）
-      sourcePath: "", // 源路径
-      targetDiskId: "", // 目标磁盘ID（格式：C、D，无冒号）
-      targetPath: "", // 目标路径
+      sourceDiskId: "",
+      sourcePath: "",
+      targetDiskId: "",
       backupMode: "COPY" as "COPY" | "MOVE",
     });
 
-    // 当前视图类型
+    // Disk-related
+    const disks = ref<any[]>([]);
+    const selectedDiskId = ref("");
+    const disksLoaded = ref(false);
+
+    // Current view type
     const currentViewType = ref<"source" | "target">("source");
 
-    // 其他状态
+    // Other states
     const sensitiveKeywords = ref("");
     const rootNode = ref<any>(null);
     const selectedNode = ref<any>(null);
@@ -264,40 +285,82 @@ export default defineComponent({
     const progress = ref(0);
     const backupMessage = ref("");
     const backupMessageType = ref<"success" | "error" | "info">("info");
-    const checkedKeys = ref<string[]>([]); // 存储选中的节点路径
+    const checkedKeys = ref<string[]>([]);
+    const isLoadingFolder = ref(false);
 
-    // 引用
+    // Refs
     const fileTree = ref(null);
     const sourceFolderInput = ref(null);
-    const targetFolderInput = ref(null);
 
-    // 路径验证状态
+    // Path validation states
     const isValidSourcePath = ref(false);
-    const isValidTargetPath = ref(false);
     const isValidSourceDiskId = ref(false);
     const isValidTargetDiskId = ref(false);
 
+    // Computed: Selected disk
+    const selectedDisk = computed(() => {
+      return (
+        disks.value.find((disk) => disk.diskId === selectedDiskId.value) || null
+      );
+    });
+
     onMounted(() => {
+      fetchDisks();
       form.value.sourcePath = backupStore.sourcePath || "";
-      form.value.targetPath = backupStore.targetPath || "";
       validatePaths();
       fetchSensitiveKeywords();
       if (form.value.sourcePath) loadCurrentDirectory();
     });
 
-    // 备份就绪状态
+    // Normalize path
+    const normalizePath = (path: string): string => {
+      path = path.replace(/\/+/g, "\\").replace(/\\+/g, "\\");
+      const match = path.match(/^([A-Za-z]:\\)/);
+      if (match) {
+        const drive = match[1];
+        path = drive + path.slice(drive.length).replace(/[A-Za-z]:\\+/g, "");
+      }
+      return path.replace(/[*?"<>|]/g, "_");
+    };
+
+    // Generate disk ID
+    const generateDiskId = (path: string): string => {
+      const diskMatch = path.match(/^([A-Za-z]:)/);
+      if (diskMatch) {
+        return `202508A${diskMatch[1][0].toUpperCase().padStart(3, "0")}`;
+      } else if (path.startsWith("\\")) {
+        return "ROOT";
+      } else {
+        let hash = 0;
+        for (let i = 0; i < path.length; i++) {
+          hash = (hash << 5) - hash + path.charCodeAt(i);
+          hash = hash & hash;
+        }
+        return "NETWORK_" + Math.abs(hash).toString(36).substring(0, 6);
+      }
+    };
+
+    // Watch disk changes
+    watch(selectedDiskId, () => {
+      form.value.targetDiskId = selectedDiskId.value;
+      validatePaths();
+      if (selectedDisk.value) {
+        loadCurrentDirectory();
+      }
+    });
+
+    // Backup readiness
     const isBackupReady = computed(() => {
       return (
         isValidSourcePath.value &&
-        isValidTargetPath.value &&
         isValidSourceDiskId.value &&
         isValidTargetDiskId.value
       );
     });
 
-    // 消息图标
+    // Message icon
     const messageIcon = computed(() => {
-      switch (backupMessageType.value) {
+      switch (backendMessageType.value) {
         case "success":
           return "success-icon";
         case "error":
@@ -309,30 +372,44 @@ export default defineComponent({
       }
     });
 
-    // 路径验证
+    // Fetch disks
+    const fetchDisks = async () => {
+      try {
+        disksLoaded.value = false;
+        setMessage("正在获取磁盘列表...", "info");
+        const diskList = await diskApi.scanDisks();
+        disks.value = diskList || [];
+        disksLoaded.value = true;
+        setMessage(`已发现 ${disks.value.length} 个可用磁盘`, "success");
+      } catch (err: any) {
+        console.error("获取磁盘列表失败:", err);
+        disks.value = [];
+        disksLoaded.value = true;
+        setMessage(`获取磁盘列表失败: ${err.message || "未知错误"}`, "error");
+      }
+    };
+
+    // Validate paths
     const validatePaths = () => {
       isValidSourcePath.value =
         !!form.value.sourcePath && form.value.sourcePath.trim() !== "";
-      isValidTargetPath.value =
-        !!form.value.targetPath && form.value.targetPath.trim() !== "";
       isValidSourceDiskId.value = /^[A-Z0-9_]+$/.test(form.value.sourceDiskId);
       isValidTargetDiskId.value = /^[A-Z0-9_]+$/.test(form.value.targetDiskId);
     };
 
-    // 切换视图并加载目录
+    // Switch view and load directory
     const setCurrentView = (type: "source" | "target") => {
       currentViewType.value = type;
       loadCurrentDirectory();
     };
 
-    // 加载当前视图的目录
-    const loadCurrentDirectory = () => {
+    // Load current directory
+    const loadCurrentDirectory = async () => {
       const currentPath =
-        currentViewType.value === "source"
-          ? form.value.sourcePath
-          : form.value.targetPath;
+        currentViewType.value === "source" ? form.value.sourcePath : null;
 
-      if (!currentPath) return;
+      if (!currentPath && currentViewType.value === "source") return;
+      if (currentViewType.value === "target" && !selectedDiskId.value) return;
 
       try {
         setMessage(
@@ -341,32 +418,41 @@ export default defineComponent({
           }目录内容...`,
           "info"
         );
-        backupApi
-          .getSourceFiles(currentPath)
-          .then((files) => {
-            const filteredFiles = files.filter((file: any) => file.isDirectory);
-            rootNode.value = createFileNode(currentPath, filteredFiles);
-            setMessage(
-              `${
-                currentViewType.value === "source" ? "源" : "目标"
-              }目录加载成功`,
-              "success"
-            );
-          })
-          .catch((err) => {
-            setMessage(`加载失败: ${(err as Error).message}`, "error");
-          });
-      } catch (err) {
-        setMessage(`加载失败: ${(err as Error).message}`, "error");
+        const files =
+          currentViewType.value === "source"
+            ? await backupApi.getSourceFiles(currentPath!)
+            : await backupApi.getSourceFiles(selectedDisk.value.mountPoint);
+        const filteredFiles = files.map((file: any) => ({
+          name: file.split("\\").pop() || file,
+          path: normalizePath(file),
+          isDirectory: true,
+          size: 0,
+          lastModified: Date.now(),
+        }));
+        rootNode.value = createFileNode(
+          currentViewType.value === "source"
+            ? currentPath!
+            : selectedDisk.value.mountPoint,
+          filteredFiles
+        );
+        setMessage(
+          `${currentViewType.value === "source" ? "源" : "目标"}目录加载成功`,
+          "success"
+        );
+      } catch (err: any) {
+        setMessage(`加载失败: ${err.message || "未知错误"}`, "error");
       }
     };
 
-    // 选择源目录
+    // Select source folder
     const selectSourceFolder = () => {
-      (sourceFolderInput.value as HTMLInputElement).click();
+      const input = sourceFolderInput.value as HTMLInputElement;
+      if (input) input.click();
     };
 
     const handleSourceFolderSelect = (e: Event) => {
+      isLoadingFolder.value = true;
+
       const input = e.target as HTMLInputElement;
       if (input.files?.length) {
         try {
@@ -377,35 +463,15 @@ export default defineComponent({
             return;
           }
 
-          // 处理路径格式
           const folderName = relativePath.split("/")[0];
-          const fullPath = firstFile.path
-            .replace(/\\/g, "/")
-            .replace(`/${relativePath}`, `/${folderName}`);
+          const fullPath = normalizePath(
+            firstFile.path
+              .replace(/\\/g, "/")
+              .replace(`/${relativePath}`, `/${folderName}`)
+          );
 
           form.value.sourcePath = fullPath;
-
-          // 提取磁盘ID
-          const diskMatch = fullPath.match(/^([A-Za-z]):/);
-          if (diskMatch) {
-            form.value.sourceDiskId = diskMatch[1].toUpperCase(); // 转为大写（如c→C）
-          } else if (fullPath.startsWith("/")) {
-            // 处理类Unix系统路径
-            form.value.sourceDiskId = "ROOT";
-          } else {
-            // 网络路径或特殊磁盘
-            form.value.sourceDiskId =
-              "NETWORK_" + btoa(fullPath).substring(0, 6);
-          }
-
-          // 检查磁盘有效性
-          if (!checkDiskExists(form.value.sourceDiskId)) {
-            setMessage(
-              `源磁盘 ${form.value.sourceDiskId} 不存在或不可访问`,
-              "error"
-            );
-            return;
-          }
+          form.value.sourceDiskId = generateDiskId(fullPath);
 
           backupStore.updateSourcePath(fullPath);
           validatePaths();
@@ -420,152 +486,97 @@ export default defineComponent({
             )}`,
             "success"
           );
-        } catch (err) {
-          setMessage("选择目录失败: " + (err as Error).message, "error");
+        } catch (err: any) {
+          setMessage(`选择目录失败: ${err.message || "未知错误"}`, "error");
         } finally {
-          input.value = null;
+          input.value = "";
+          isLoadingFolder.value = false;
         }
+      } else {
+        isLoadingFolder.value = false;
       }
     };
 
-    // 选择目标目录
-    const selectTargetFolder = () => {
-      (targetFolderInput.value as HTMLInputElement).click();
-    };
-
-    const handleTargetFolderSelect = (e: Event) => {
-      const input = e.target as HTMLInputElement;
-      if (input.files?.length) {
-        try {
-          const firstFile = input.files[0];
-          const relativePath = firstFile.webkitRelativePath;
-          if (!relativePath) {
-            setMessage("请选择非根目录的文件夹", "warning");
-            return;
-          }
-
-          // 处理路径格式
-          const folderName = relativePath.split("/")[0];
-          const fullPath = firstFile.path
-            .replace(/\\/g, "/")
-            .replace(`/${relativePath}`, `/${folderName}`);
-
-          form.value.targetPath = fullPath;
-
-          // 提取磁盘ID
-          const diskMatch = fullPath.match(/^([A-Za-z]):/);
-          if (diskMatch) {
-            form.value.targetDiskId = diskMatch[1].toUpperCase(); // 转为大写
-          } else if (fullPath.startsWith("/")) {
-            // 处理类Unix系统路径
-            form.value.targetDiskId = "ROOT";
-          } else {
-            // 网络路径或特殊磁盘
-            form.value.targetDiskId =
-              "NETWORK_" + btoa(fullPath).substring(0, 6);
-          }
-
-          // 检查磁盘有效性
-          if (!checkDiskExists(form.value.targetDiskId)) {
-            setMessage(
-              `目标磁盘 ${form.value.targetDiskId} 不存在或不可访问`,
-              "error"
-            );
-            return;
-          }
-
-          backupStore.updateTargetPath(fullPath);
-          validatePaths();
-
-          if (currentViewType.value === "target") {
-            loadCurrentDirectory();
-          }
-          setMessage(
-            `已选择目标目录（磁盘: ${form.value.targetDiskId}）: ${formatPath(
-              fullPath
-            )}`,
-            "success"
-          );
-        } catch (err) {
-          setMessage("选择目标目录失败: " + (err as Error).message, "error");
-        } finally {
-          input.value = null;
-        }
+    // Handle disk change
+    const onDiskChange = () => {
+      if (selectedDisk.value) {
+        loadCurrentDirectory();
       }
     };
 
-    // 刷新功能
+    // Refresh
     const refresh = () => {
       try {
+        fetchDisks();
         rootNode.value = null;
         resetSelection();
         form.value.sourcePath = "";
-        form.value.targetPath = "";
         form.value.sourceDiskId = "";
         form.value.targetDiskId = "";
+        selectedDiskId.value = "";
         backupStore.updateSourcePath("");
-        backupStore.updateTargetPath("");
         validatePaths();
-        (sourceFolderInput.value as HTMLInputElement).value = null;
-        (targetFolderInput.value as HTMLInputElement).value = null;
+
+        const input = sourceFolderInput.value as HTMLInputElement;
+        if (input) input.value = "";
         setMessage("已清除所有选择", "success");
-      } catch (err) {
-        setMessage("刷新失败: " + (err as Error).message, "error");
+      } catch (err: any) {
+        setMessage(`刷新失败: ${err.message || "未知错误"}`, "error");
       }
     };
 
-    // 重置选择状态
+    // Reset selection
     const resetSelection = () => {
-      checkedKeys.value = []; // 重置选中状态
+      checkedKeys.value = [];
       selectedNode.value = null;
       progress.value = 0;
     };
 
-    // 创建文件节点（支持多层展开）
+    // Create file node
     const createFileNode = (parentPath: string, files: any[]) => {
       return {
-        name: parentPath.split("/").pop() || "",
-        path: parentPath,
+        name: parentPath.split("\\").pop() || "",
+        path: normalizePath(parentPath),
         isDirectory: true,
         children: files.map((file) => ({
           name: file.name,
-          path: file.path.replace(/\\/g, "/"),
+          path: file.path,
           isDirectory: file.isDirectory,
-          size: file.size,
-          lastModified: file.lastModified,
-          children: [], // 子节点初始为空
-          childrenLoaded: false, // 是否加载过子节点
-          isExpanded: false, // 是否展开
+          size: file.size || 0,
+          lastModified: file.lastModified || Date.now(),
+          children: [],
+          childrenLoaded: false,
+          isExpanded: false,
           isSensitive: !file.isDirectory && checkSensitive(file.name),
         })),
       };
     };
 
-    // 检查敏感文件
+    // Check sensitive files
     const checkSensitive = (fileName: string) => {
       return sensitiveKeywords.value
         .split("|")
         .some((kw) => kw.trim() && fileName.includes(kw.trim()));
     };
 
-    // 处理节点选择
+    // Handle node check
     const handleNodeCheck = (node: any, checked: boolean) => {
       if (!node.isDirectory) {
-        checkedKeys.value = []; // 清空选中状态
+        checkedKeys.value = [];
         setMessage("只能选择文件夹", "warning");
         return;
       }
       if (checked) {
-        checkedKeys.value = [node.path]; // 设置选中状态
+        checkedKeys.value = [node.path];
         selectedNode.value = node;
         setMessage(`已选择: ${formatPath(node.path)}`, "info");
       } else {
-        checkedKeys.value = []; // 清空选中状态
+        checkedKeys.value = [];
         selectedNode.value = null;
       }
     };
 
-    // 加载节点子目录（支持多层展开）
+    // Load node children
     const loadNodeChildren = async (node: any) => {
       if (!node.isDirectory || node.childrenLoaded) return;
 
@@ -574,34 +585,30 @@ export default defineComponent({
         setMessage(`正在加载 ${node.name}...`, "info");
         const files = await backupApi.getSourceFiles(node.path);
         node.children = files.map((file: any) => ({
-          name: file.name,
-          path: file.path.replace(/\\/g, "/"),
-          isDirectory: file.isDirectory,
-          size: file.size,
-          lastModified: file.lastModified,
+          name: file.split("\\").pop() || file,
+          path: normalizePath(file),
+          isDirectory: true,
+          size: 0,
+          lastModified: Date.now(),
           children: [],
           childrenLoaded: false,
-          isExpanded: false, // 初始不展开，需手动点击
-          isSensitive: !file.isDirectory && checkSensitive(file.name),
+          isExpanded: false,
+          isSensitive: false,
         }));
         node.childrenLoaded = true;
-        node.isExpanded = true; // 加载后自动展开当前目录
+        node.isExpanded = true;
         setMessage(`${node.name} 加载完成`, "success");
-      } catch (err) {
-        setMessage(`加载失败: ${(err as Error).message}`, "error");
+      } catch (err: any) {
+        setMessage(`加载失败: ${err.message || "未知错误"}`, "error");
       } finally {
         node.loading = false;
       }
     };
 
-    // 开始备份
+    // Start backup
     const startBackup = async () => {
       if (!isBackupReady.value) {
-        setMessage("请选择有效的源目录和目标目录", "error");
-        return;
-      }
-      if (form.value.sourcePath === form.value.targetPath) {
-        setMessage("源目录和目标目录不能相同", "error");
+        setMessage("请选择有效的源目录和目标磁盘", "error");
         return;
       }
 
@@ -610,34 +617,32 @@ export default defineComponent({
         setMessage("备份准备中...", "info");
         const backupSource = selectedNode.value?.path || form.value.sourcePath;
 
-        console.log("开始备份，参数:", {
+        const payload = {
           sourceDiskId: form.value.sourceDiskId,
           sourcePath: backupSource,
           targetDiskId: form.value.targetDiskId,
-          targetPath: form.value.targetPath,
           backupMode: form.value.backupMode,
-        });
+        };
+        console.log("Sending backup request with payload:", payload);
 
-        const { taskId } = await backupApi.createTask({
-          sourceDiskId: form.value.sourceDiskId,
-          sourcePath: backupSource,
-          targetDiskId: form.value.targetDiskId,
-          targetPath: form.value.targetPath,
-          backupMode: form.value.backupMode,
-        });
+        const { taskId } = await backupApi.createTask(payload);
         monitorBackupProgress(taskId);
-      } catch (err) {
+      } catch (err: any) {
         isBackingUp.value = false;
-        // 优化错误提示：明确磁盘ID问题
-        const errorMsg = (err as Error).message.includes("磁盘不存在")
-          ? `备份失败: 目标磁盘 ${form.value.targetDiskId} 不存在或不可访问，请检查路径`
-          : `备份失败: ${(err as Error).message}`;
+        const errorMsg = err.message.includes("磁盘不存在")
+          ? `备份失败: 目标磁盘 ${form.value.targetDiskId} 不存在或不可访问`
+          : `备份失败: ${err.message || "未知错误"}`;
         setMessage(errorMsg, "error");
+        console.error(
+          "Backup error:",
+          err.response?.data,
+          err.response?.status
+        );
       }
     };
 
-    // 监控备份进度
-    const monitorBackupProgress = (taskId: string) => {
+    // Monitor backup progress
+    const monitorBackupProgress = async (taskId: string) => {
       const interval = setInterval(async () => {
         try {
           const { progress: currentProgress } = await backupApi.getProgress(
@@ -648,24 +653,25 @@ export default defineComponent({
             clearInterval(interval);
             isBackingUp.value = false;
             setMessage("备份完成", "success");
+            fetchDisks();
           }
-        } catch (err) {
+        } catch (err: any) {
           clearInterval(interval);
           isBackingUp.value = false;
-          setMessage("备份中断", "error");
+          setMessage(`备份中断: ${err.message || "未知错误"}`, "error");
         }
       }, 1000);
     };
 
-    // 敏感关键词相关
+    // Sensitive keywords
     const fetchSensitiveKeywords = async () => {
       try {
         const config = await configApi.getConfig({
           keys: "sensitive_keywords",
         });
         sensitiveKeywords.value = config.sensitive_keywords || "";
-      } catch (err) {
-        setMessage("获取敏感关键词失败", "error");
+      } catch (err: any) {
+        setMessage(`获取敏感关键词失败: ${err.message || "未知错误"}`, "error");
       }
     };
 
@@ -676,34 +682,15 @@ export default defineComponent({
           value: sensitiveKeywords.value,
         });
         setMessage("敏感关键词保存成功", "success");
-      } catch (err) {
-        setMessage("保存失败", "error");
+      } catch (err: any) {
+        setMessage(`保存失败: ${err.message || "未知错误"}`, "error");
       }
     };
 
-    // 辅助函数：检查磁盘是否存在（前端模拟，实际需后端配合）
-    const checkDiskExists = (diskId: string) => {
-      // 注意：前端无法直接访问系统磁盘信息，此函数仅为示例
-      // 实际项目中应调用后端API验证磁盘存在性
-
-      // 模拟验证逻辑：
-      if (diskId === "ROOT") return true; // 类Unix根目录
-      if (diskId.startsWith("NETWORK_")) return true; // 网络路径
-
-      // Windows盘符验证（示例）
-      if (/^[A-Z]$/.test(diskId)) {
-        // 此处应调用后端API检查
-        console.log(`模拟检查磁盘 ${diskId} 是否存在...`);
-        return true; // 假设所有A-Z盘符都可能存在
-      }
-
-      return false;
-    };
-
-    // 工具函数
+    // Utility functions
     const setMessage = (
       msg: string,
-      type: "success" | "error" | "info" = "info"
+      type: "success" | "error" | "info" | "warning" = "info"
     ) => {
       backupMessage.value = msg;
       backupMessageType.value = type;
@@ -714,16 +701,17 @@ export default defineComponent({
     };
 
     const formatPath = (path: string) => {
+      if (!path) return "";
       const maxLength = 50;
       if (path.length <= maxLength) return path;
-      const segments = path.split("/");
+      const segments = path.split("\\");
       return segments.length <= 3
         ? path
-        : `${segments[0]}/.../${segments.slice(-2).join("/")}`;
+        : `${segments[0]}\\...\\${segments.slice(-2).join("\\")}`;
     };
 
     const formatSize = (size?: number) => {
-      if (!size || size < 0) return "未知";
+      if (size === undefined || size === null || size < 0) return "未知";
       if (size < 1024) return `${size} B`;
       if (size < 1024 * 1024) return `${(size / 1024).toFixed(2)} KB`;
       if (size < 1024 * 1024 * 1024)
@@ -739,7 +727,7 @@ export default defineComponent({
       if (!node || !node.children) return 0;
       let count = node.isDirectory ? 1 : 0;
       node.children.forEach((child: any) => {
-        count += countDirectories(child); // 递归统计所有层级目录
+        count += countDirectories(child);
       });
       return count;
     };
@@ -757,10 +745,15 @@ export default defineComponent({
       isBackupReady,
       messageIcon,
       checkedKeys,
+      isLoadingFolder,
+      disks,
+      selectedDiskId,
+      selectedDisk,
+      disksLoaded,
+
       selectSourceFolder,
       handleSourceFolderSelect,
-      selectTargetFolder,
-      handleTargetFolderSelect,
+      onDiskChange,
       loadNodeChildren,
       handleNodeCheck,
       startBackup,
@@ -775,13 +768,12 @@ export default defineComponent({
       countDirectories,
       fileTree,
       sourceFolderInput,
-      targetFolderInput,
     };
   },
 });
 </script>
-
 <style scoped>
+/* 原有样式保持不变 */
 .backup-manager {
   max-width: 1400px;
   margin: 0 auto;
@@ -945,6 +937,11 @@ h1 {
   font-size: 14px;
   min-width: 180px;
   transition: border-color 0.2s;
+}
+
+.select-control:disabled {
+  background-color: #f1f5f9;
+  cursor: not-allowed;
 }
 
 .select-control:focus {
@@ -1288,6 +1285,59 @@ h1 {
   color: #64748b;
 }
 
+/* 文件夹选择加载动画样式 */
+.loading-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(255, 255, 255, 0.8);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 1000;
+  backdrop-filter: blur(2px);
+  animation: fadeIn 0.3s ease-in-out;
+}
+
+.loading-spinner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.loading-spinner .spinner {
+  width: 48px;
+  height: 48px;
+  border: 5px solid #f3f3f3;
+  border-top: 5px solid #3b82f6;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+
+.loading-text {
+  color: #334155;
+  font-size: 16px;
+  font-weight: 500;
+}
+
+/* 磁盘选择和路径输入样式 */
+.disk-selector {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #334155;
+  font-size: 14px;
+  min-width: 280px;
+}
+
+.subpath-input:focus {
+  outline: none;
+  border-color: #3b82f6;
+}
+
 @media (max-width: 1024px) {
   .main-content {
     flex-direction: column;
@@ -1310,9 +1360,14 @@ h1 {
     align-items: stretch;
   }
 
-  .backup-mode-selector {
+  .backup-mode-selector,
+  .disk-selector,
+  .path-input {
     width: 100%;
-    justify-content: space-between;
+  }
+
+  .path-input-group {
+    width: 100%;
   }
 
   .select-control {

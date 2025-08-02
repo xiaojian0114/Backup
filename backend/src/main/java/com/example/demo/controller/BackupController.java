@@ -13,7 +13,10 @@ import com.example.demo.service.SearchService;
 import com.example.demo.util.CryptoUtil;
 import jcifs.smb.SmbException;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
@@ -25,8 +28,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 @CrossOrigin(origins = "http://localhost:5173")
 @RestController
@@ -56,6 +57,7 @@ public class BackupController {
             BackupTask classifiedTask = classificationService.classifyData(sourcePath);
             return ResponseResult.success(classifiedTask, "数据分类成功");
         } catch (Exception e) {
+            log.error("分类失败: sourcePath={}", sourcePath, e);
             return ResponseResult.fail("分类失败：" + e.getMessage());
         }
     }
@@ -64,25 +66,26 @@ public class BackupController {
         if (path == null) return "";
 
         path = path.replace("/", "\\");
-
         while (path.endsWith("\\") && path.length() > 3) {
             path = path.substring(0, path.length() - 1);
         }
-
         if (path.length() > 1 && path.charAt(1) == ':') {
             path = path.substring(0, 1).toUpperCase() + path.substring(1);
         }
-
         return path;
     }
 
     @PostMapping("/backup")
+    @Transactional
     public ResponseResult<String> startBackup(@RequestBody Map<String, String> request) {
         String sourceDiskId = request.get("sourceDiskId");
         String sourcePath = normalizePath(request.get("sourcePath"));
         String targetDiskId = request.get("targetDiskId");
         String targetPath = normalizePath(request.get("targetPath"));
         String backupMode = request.get("backupMode");
+
+        log.info("收到备份请求: sourcePath={}, targetDiskId={}, targetPath={}, backupMode={}",
+                sourcePath, targetDiskId, targetPath, backupMode);
 
         if (sourcePath == null || targetDiskId == null || targetPath == null) {
             return ResponseResult.fail("源路径、目标磁盘或目标路径不能为空");
@@ -106,20 +109,20 @@ public class BackupController {
                 if (parentDir == null || !Files.isWritable(parentDir)) {
                     throw new SecurityException("无权限在目标位置创建目录");
                 }
-
                 Files.createDirectories(fullTargetPath);
-                System.out.println("目标目录创建成功: " + fullTargetPath);
+                log.info("目标目录创建成功: {}", fullTargetPath);
             } else if (!Files.isDirectory(fullTargetPath)) {
                 return ResponseResult.fail("目标路径已存在但不是目录: " + fullTargetPath);
             }
         } catch (AccessDeniedException e) {
-            String errorMsg = "访问被拒绝: " + fullTargetPath + " | 错误: " + e.getMessage();
-            return ResponseResult.fail(errorMsg);
+            log.error("访问被拒绝: {}", fullTargetPath, e);
+            return ResponseResult.fail("访问被拒绝: " + fullTargetPath + " | 错误: " + e.getMessage());
         } catch (SecurityException e) {
+            log.error("安全异常: {}", fullTargetPath, e);
             return ResponseResult.fail(e.getMessage());
         } catch (IOException e) {
-            String errorMsg = "无法创建目标路径: " + fullTargetPath + " | 错误: " + e.getMessage();
-            return ResponseResult.fail(errorMsg);
+            log.error("无法创建目标路径: {}", fullTargetPath, e);
+            return ResponseResult.fail("无法创建目标路径: " + fullTargetPath + " | 错误: " + e.getMessage());
         }
 
         BackupTask task = new BackupTask();
@@ -132,9 +135,11 @@ public class BackupController {
 
         try {
             backupService.executeBackup(task, targetDisk);
+            log.info("备份任务已启动: sourcePath={}", sourcePath);
             return ResponseResult.success("备份任务已启动");
         } catch (Exception e) {
-            return ResponseResult.fail("备份失败: " + e.getMessage());
+            log.error("备份失败: sourcePath={}", sourcePath, e);
+            return ResponseResult.fail("备份失败: " + e.getMessage() + " | 详细错误: " + e.toString());
         }
     }
 
@@ -144,6 +149,7 @@ public class BackupController {
             HardDisk initializedDisk = diskManagementService.initializeDisk(disk.getSerialNumber(), disk.getTotalCapacity());
             return ResponseResult.success(initializedDisk, "磁盘初始化成功");
         } catch (Exception e) {
+            log.error("磁盘初始化失败: serialNumber={}", disk.getSerialNumber(), e);
             return ResponseResult.fail("磁盘初始化失败: " + e.getMessage());
         }
     }
@@ -154,6 +160,7 @@ public class BackupController {
             diskManagementService.checkAndMigrateDisks();
             return ResponseResult.success("磁盘检查和迁移完成");
         } catch (Exception e) {
+            log.error("磁盘检查失败", e);
             return ResponseResult.fail("磁盘检查失败: " + e.getMessage());
         }
     }
@@ -171,6 +178,7 @@ public class BackupController {
             diskManagementService.migrateDisk(sourceDisk, targetDisk);
             return ResponseResult.success("磁盘迁移成功");
         } catch (Exception e) {
+            log.error("磁盘迁移失败: sourceDiskId={}, targetDiskId={}", sourceDiskId, targetDiskId, e);
             return ResponseResult.fail("磁盘迁移失败: " + e.getMessage());
         }
     }
@@ -181,6 +189,7 @@ public class BackupController {
             List<BackupLog> results = searchService.searchFiles(keyword);
             return ResponseResult.success(results, "搜索完成");
         } catch (Exception e) {
+            log.error("搜索失败: keyword={}", keyword, e);
             return ResponseResult.fail("搜索失败: " + e.getMessage());
         }
     }
@@ -212,6 +221,7 @@ public class BackupController {
 
             return ResponseResult.success(fileList, "文件列表获取成功");
         } catch (Exception e) {
+            log.error("文件列表获取失败: defaultPath={}", request.getOrDefault("defaultPath", ""), e);
             return ResponseResult.fail("处理失败: " + e.getMessage());
         }
     }
@@ -225,6 +235,7 @@ public class BackupController {
             double progress = totalSize > 0 ? (transferred * 100.0 / totalSize) : 0;
             return ResponseResult.success(Map.of("progress", progress), "获取进度成功");
         } catch (Exception e) {
+            log.error("获取备份进度失败: taskId={}", taskId, e);
             return ResponseResult.fail("获取进度失败: " + e.getMessage());
         }
     }
@@ -235,6 +246,7 @@ public class BackupController {
             List<HardDisk> disks = diskManagementService.scanAndUpdateDisks();
             return ResponseResult.success(disks, "磁盘扫描成功，共发现" + disks.size() + "个磁盘");
         } catch (Exception e) {
+            log.error("磁盘扫描失败", e);
             return ResponseResult.fail("扫描失败：" + e.getMessage());
         }
     }
@@ -255,14 +267,14 @@ public class BackupController {
             }
 
             String encryptedPwd = CryptoUtil.encrypt(password);
-            log.info("Encrypted password in controller: {}", encryptedPwd);
+            log.info("Encrypted password: {}", encryptedPwd);
             HardDisk disk = diskManagementService.initializeRemoteSmbDisk(smbUrl, username, encryptedPwd, serialNumber);
             return ResponseResult.success(disk, "SMB远程磁盘初始化成功");
         } catch (SmbException e) {
-            log.error("SMB connection failed: {}", e.getMessage(), e);
-            return ResponseResult.fail("SMB 连接失败：" + e.getMessage());
+            log.error("SMB连接失败: {}", e.getMessage(), e);
+            return ResponseResult.fail("SMB连接失败：" + e.getMessage());
         } catch (Exception e) {
-            log.error("Initialization failed: {}", e.getMessage(), e);
+            log.error("SMB初始化失败: {}", e.getMessage(), e);
             return ResponseResult.fail("初始化失败：" + e.getMessage());
         }
     }
@@ -276,6 +288,7 @@ public class BackupController {
             );
             return ResponseResult.success(initializedDisk, "本地磁盘初始化成功");
         } catch (Exception e) {
+            log.error("本地磁盘初始化失败: serialNumber={}", disk.getSerialNumber(), e);
             return ResponseResult.fail("本地磁盘初始化失败: " + e.getMessage());
         }
     }
@@ -296,11 +309,11 @@ public class BackupController {
             }
 
             String encryptedPwd = CryptoUtil.encrypt(password);
-            log.info("Encrypted password in controller: {}", encryptedPwd);
+            log.info("Encrypted password: {}", encryptedPwd);
             HardDisk disk = diskManagementService.initializeRemoteSmbDisk(smbUrl, username, encryptedPwd, serialNumber);
             return ResponseResult.success(disk, "SMB远程磁盘初始化成功");
         } catch (Exception e) {
-            log.error("SMB initialization failed: {}", e.getMessage(), e);
+            log.error("SMB远程磁盘初始化失败: {}", e.getMessage(), e);
             return ResponseResult.fail("SMB远程磁盘初始化失败: " + e.getMessage());
         }
     }

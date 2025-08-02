@@ -17,6 +17,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.StreamSupport;
 
 @Slf4j
@@ -29,12 +30,11 @@ public class DiskManagementService {
 
     private static final long MIGRATION_THRESHOLD = 50L * 1024 * 1024 * 1024; // 50GB
 
-    // 在 DiskManagementService 类中添加以下方法
     public HardDisk initializeDisk(String serialNumber, long totalCapacity) throws Exception {
-        // 检查是否已存在
-        HardDisk existingDisk = diskRepository.findBySerialNumber(serialNumber);
-        if (existingDisk != null) {
-            return existingDisk;
+        // 使用Optional避免空指针，通过序列号检查是否存在
+        Optional<HardDisk> existingDiskOpt = diskRepository.findBySerialNumber(serialNumber);
+        if (existingDiskOpt.isPresent()) {
+            return existingDiskOpt.get();
         }
 
         // 生成新磁盘ID（使用固定格式）
@@ -67,10 +67,11 @@ public class DiskManagementService {
             long availableCapacity = spaces[1];
             log.info("SMB disk capacity - Total: {} bytes, Available: {} bytes", totalCapacity, availableCapacity);
 
-            HardDisk existingDisk = diskRepository.findBySerialNumber(serialNumber);
-            if (existingDisk != null) {
+            // 使用Optional检查是否存在
+            Optional<HardDisk> existingDiskOpt = diskRepository.findBySerialNumber(serialNumber);
+            if (existingDiskOpt.isPresent()) {
                 log.info("SMB disk already exists: {}", serialNumber);
-                return existingDisk;
+                return existingDiskOpt.get();
             }
 
             // 使用固定格式ID
@@ -136,6 +137,7 @@ public class DiskManagementService {
 
     /**
      * 扫描并更新所有磁盘（本地+远程）
+     * 修复：使用serialNumber作为唯一标识，解决唯一约束冲突
      */
     public List<HardDisk> scanAndUpdateDisks() throws Exception {
         List<HardDisk> updatedDisks = new ArrayList<>();
@@ -143,21 +145,23 @@ public class DiskManagementService {
         // 1. 处理本地磁盘
         List<HardDisk> physicalDisks = DiskScanner.scanPhysicalDisks();
         for (HardDisk scannedDisk : physicalDisks) {
-            // 使用ID作为唯一标识
-            HardDisk existing = diskRepository.findByDiskId(scannedDisk.getDiskId());
+            // 关键修复：通过serialNumber检查是否存在（与数据库唯一约束一致）
+            Optional<HardDisk> existingOpt = diskRepository.findBySerialNumber(scannedDisk.getSerialNumber());
 
-            if (existing != null) {
+            if (existingOpt.isPresent()) {
                 // 更新现有记录
+                HardDisk existing = existingOpt.get();
                 existing.setTotalCapacity(scannedDisk.getTotalCapacity());
                 existing.setAvailableCapacity(scannedDisk.getAvailableCapacity());
                 existing.setMountPoint(scannedDisk.getMountPoint());
                 existing.setStatus("ACTIVE");
+                existing.setDiskId(scannedDisk.getDiskId()); // 同步最新的diskId
                 updatedDisks.add(diskRepository.save(existing));
-                log.info("更新磁盘: {}", existing.getDiskId());
+                log.info("更新磁盘: {}", existing.getSerialNumber());
             } else {
                 // 保存新记录
                 updatedDisks.add(diskRepository.save(scannedDisk));
-                log.info("添加新磁盘: {}", scannedDisk.getDiskId());
+                log.info("添加新磁盘: {}", scannedDisk.getSerialNumber());
             }
         }
 
